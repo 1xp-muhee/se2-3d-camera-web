@@ -1,0 +1,221 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>SE2 Multi-Cam 3D Capture</title>
+  <style>
+    :root { --bg:#0b1020; --card:#131a2f; --muted:#9aa4c7; --text:#eef2ff; --accent:#7c9cff; --ok:#31d0aa; }
+    * { box-sizing:border-box; }
+    body { margin:0; font-family:Inter,system-ui,-apple-system,Segoe UI,Roboto,sans-serif; background:linear-gradient(180deg,#0b1020,#0f1630 50%,#0b1020); color:var(--text); }
+    .wrap { max-width:1000px; margin:0 auto; padding:24px; }
+    .card { background:rgba(19,26,47,.9); border:1px solid #243056; border-radius:16px; padding:16px; margin-bottom:16px; }
+    h1 { margin:0 0 10px; font-size:28px; }
+    h2 { margin:0 0 10px; font-size:18px; }
+    p,li { color:#d8defa; line-height:1.55; }
+    .muted { color:var(--muted); font-size:14px; }
+    .grid { display:grid; gap:12px; grid-template-columns:repeat(auto-fit,minmax(240px,1fr)); }
+    input,select,button,textarea { width:100%; border-radius:10px; border:1px solid #324172; background:#0f1630; color:var(--text); padding:10px; }
+    button { cursor:pointer; background:#1b2850; }
+    button.primary { background:var(--accent); color:#081032; font-weight:700; border:none; }
+    button.ok { background:var(--ok); color:#04261d; font-weight:700; border:none; }
+    .row { display:flex; gap:8px; flex-wrap:wrap; }
+    .row > * { flex:1; }
+    video, canvas, img { width:100%; border-radius:12px; border:1px solid #2b3b68; background:#050a17; }
+    .shots { display:grid; grid-template-columns:repeat(auto-fill,minmax(130px,1fr)); gap:8px; }
+    .chip { display:inline-block; padding:4px 10px; border-radius:99px; background:#1c2748; color:#b8c5f8; font-size:12px; }
+    code { background:#1b264a; padding:2px 6px; border-radius:6px; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <h1>📷 iPhone SE2 Multi-Cam 3D Capture (Web MVP)</h1>
+    <p class="muted">여러 대의 SE2로 피사체를 각도별 촬영해서 포토그래메트리(RealityCapture/Polycam/Metashape 등) 입력용 데이터셋을 만드는 페이지입니다.</p>
+
+    <div class="card">
+      <h2>1) 사용법 (핵심)</h2>
+      <ol>
+        <li>각 아이폰에서 같은 링크를 열고 <b>Cam ID</b>를 다르게 입력</li>
+        <li>카메라 권한 허용 후 피사체 중심으로 고정</li>
+        <li><b>동시 카운트다운</b>으로 각 기기에서 촬영</li>
+        <li>각 기기에서 <b>metadata JSON</b> + 이미지 저장</li>
+        <li>PC에서 폴더를 합쳐 포토그래메트리 툴로 3D 복원</li>
+      </ol>
+      <div class="chip">팁: 조명 고정 + 피사체 정지 + 반사체 최소화</div>
+    </div>
+
+    <div class="card grid">
+      <div>
+        <label>Cam ID</label>
+        <input id="camId" placeholder="ex) se2-a" />
+      </div>
+      <div>
+        <label>Room/Session ID</label>
+        <input id="sessionId" placeholder="ex) object-helmet-001" />
+      </div>
+      <div>
+        <label>해상도</label>
+        <select id="res">
+          <option value="1280x720">1280x720 (안정)</option>
+          <option value="1920x1080" selected>1920x1080 (권장)</option>
+          <option value="3840x2160">4K (기기 상태 따라 불안정)</option>
+        </select>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="row">
+        <button id="startCam" class="primary">카메라 시작</button>
+        <button id="switchCam">전/후면 전환</button>
+        <button id="countdown">3초 카운트 후 촬영</button>
+        <button id="shot" class="ok">즉시 촬영</button>
+      </div>
+      <p id="status" class="muted">상태: 대기</p>
+      <video id="video" autoplay playsinline muted></video>
+      <canvas id="canvas" style="display:none"></canvas>
+    </div>
+
+    <div class="card">
+      <h2>2) 촬영 결과</h2>
+      <div class="row">
+        <button id="downloadMeta">metadata.json 다운로드</button>
+        <button id="clearAll">샷 초기화</button>
+      </div>
+      <p class="muted">각 썸네일 클릭 시 개별 이미지 다운로드</p>
+      <div id="shots" class="shots"></div>
+    </div>
+
+    <div class="card">
+      <h2>3) 포토그래메트리 입력 규칙</h2>
+      <ul>
+        <li>파일명 규칙: <code>{session}_{cam}_{timestamp}.jpg</code></li>
+        <li>기기별 metadata에 촬영시각/기울기/방향(가능한 경우) 기록</li>
+        <li>최소 20장 이상(각도 다양성) 확보하면 품질 급상승</li>
+      </ul>
+    </div>
+  </div>
+
+<script>
+(() => {
+  const $ = id => document.getElementById(id);
+  const video = $('video');
+  const canvas = $('canvas');
+  const shotsEl = $('shots');
+  const statusEl = $('status');
+  const camIdEl = $('camId');
+  const sessionIdEl = $('sessionId');
+  const resEl = $('res');
+
+  let stream = null;
+  let useFront = false;
+  let shotData = [];
+  let motion = { alpha:null, beta:null, gamma:null, ax:null, ay:null, az:null };
+
+  camIdEl.value = localStorage.getItem('se2_camId') || '';
+  sessionIdEl.value = localStorage.getItem('se2_sessionId') || '';
+
+  window.addEventListener('deviceorientation', e => {
+    motion.alpha = e.alpha; motion.beta = e.beta; motion.gamma = e.gamma;
+  });
+  window.addEventListener('devicemotion', e => {
+    motion.ax = e.acceleration?.x ?? null;
+    motion.ay = e.acceleration?.y ?? null;
+    motion.az = e.acceleration?.z ?? null;
+  });
+
+  async function startCam() {
+    try {
+      const [w,h] = resEl.value.split('x').map(Number);
+      if (stream) stream.getTracks().forEach(t => t.stop());
+      stream = await navigator.mediaDevices.getUserMedia({
+        video: { width: {ideal:w}, height:{ideal:h}, facingMode: useFront ? 'user':'environment' },
+        audio: false
+      });
+      video.srcObject = stream;
+      status('카메라 시작됨');
+    } catch (e) {
+      status('카메라 실패: ' + e.message);
+    }
+  }
+
+  function status(msg){ statusEl.textContent = '상태: ' + msg; }
+
+  function takeShot() {
+    if (!video.videoWidth) return status('카메라 먼저 시작하세요');
+    const camId = camIdEl.value.trim() || 'unknown-cam';
+    const sessionId = sessionIdEl.value.trim() || 'session';
+    localStorage.setItem('se2_camId', camId);
+    localStorage.setItem('se2_sessionId', sessionId);
+
+    canvas.width = video.videoWidth;
+    canvas.height = video.videoHeight;
+    canvas.getContext('2d').drawImage(video, 0, 0, canvas.width, canvas.height);
+
+    const ts = new Date();
+    const iso = ts.toISOString();
+    const filename = `${sessionId}_${camId}_${iso.replaceAll(':','-')}.jpg`;
+    const dataUrl = canvas.toDataURL('image/jpeg', 0.92);
+
+    const item = {
+      filename,
+      iso,
+      camId,
+      sessionId,
+      width: canvas.width,
+      height: canvas.height,
+      orientation: { ...motion },
+      userAgent: navigator.userAgent
+    };
+    shotData.push(item);
+
+    const a = document.createElement('a');
+    a.href = dataUrl;
+    a.download = filename;
+    const img = document.createElement('img');
+    img.src = dataUrl;
+    img.title = `${filename}\n클릭해서 저장`;
+    a.appendChild(img);
+    shotsEl.prepend(a);
+    status(`촬영 완료: ${filename}`);
+  }
+
+  function countdownShot(sec=3){
+    let left = sec;
+    status(`${left}초 후 촬영`);
+    const t = setInterval(() => {
+      left -= 1;
+      if (left <= 0) {
+        clearInterval(t);
+        takeShot();
+      } else {
+        status(`${left}초 후 촬영`);
+      }
+    }, 1000);
+  }
+
+  function downloadMeta(){
+    const payload = {
+      exportedAt: new Date().toISOString(),
+      total: shotData.length,
+      shots: shotData
+    };
+    const blob = new Blob([JSON.stringify(payload, null, 2)], {type:'application/json'});
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    const sid = sessionIdEl.value.trim() || 'session';
+    const cid = camIdEl.value.trim() || 'cam';
+    a.download = `${sid}_${cid}_metadata.json`;
+    a.click();
+    URL.revokeObjectURL(a.href);
+  }
+
+  $('startCam').onclick = startCam;
+  $('switchCam').onclick = () => { useFront = !useFront; startCam(); };
+  $('shot').onclick = takeShot;
+  $('countdown').onclick = () => countdownShot(3);
+  $('downloadMeta').onclick = downloadMeta;
+  $('clearAll').onclick = () => { shotData = []; shotsEl.innerHTML=''; status('샷 초기화 완료'); };
+})();
+</script>
+</body>
+</html>
